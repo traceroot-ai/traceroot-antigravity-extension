@@ -1,0 +1,15 @@
+{
+  "traceroot": {
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          { "type": "command", "command": "node ./traceroot.mjs", "timeout": 30 }
+        ]
+      }
+    ],
+    "Stop": [
+      { "type": "command", "command": "node ./traceroot.mjs", "timeout": 30 }
+    ]
+  }
+}
