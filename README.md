@@ -27,7 +27,7 @@ A subagent's `Stop` counts as a recording hook. Its note is saved under the main
 
 Antigravity writes the chat to a transcript file, one JSON line per step. The plugin reads the full transcript when it exists. It takes the prompt, each model step, each tool call, the output, the times and the token counts from there. The notes hold no tool output. Notes live in `~/.gemini/state/traceroot/<conversation_id>/`. Only your own user account can open that folder. A chat's folder is removed after 30 days without use.
 
-Antigravity writes the token counts for each model step. Each LLM span gets its own counts. Antigravity leaves cached tokens out of the input count, so the plugin sends input plus cache read as the input. If a step has no counts, traceroot estimates them from the text. traceroot works out the cost from the model name.
+Antigravity writes the token counts for each model step. Each LLM span gets its own counts. Antigravity leaves cached tokens out of the input count, so the plugin sends input plus cache read as the input. If a step has no counts, traceroot estimates them from the text. traceroot works out the cost from the model name. Antigravity adds the thinking level to that name, as in `gemini-4-hydrogen-high`. The plugin sends the plain name, so traceroot finds the price, and puts the level in the LLM span's metadata.
 
 Antigravity can fire `Stop` before the final answer is in the transcript. The plugin waits up to 2 seconds for it. If the answer comes later, the worker sends the turn again with the answer.
 

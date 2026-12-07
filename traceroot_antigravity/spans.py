@@ -15,6 +15,7 @@ turn is sent later.
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 from opentelemetry import trace
@@ -39,11 +40,19 @@ OI: dict[str, str] = {
     "SESSION": "session.id",
 }
 _REASON_CHARS = 200
+# Antigravity adds the thinking level to the model name: "gemini-4-hydrogen-high".
+_LEVEL_RE = re.compile(r"(.+)-(low|medium|high|xhigh|thinking)", re.IGNORECASE)
 
 
 def _span_text(s, max_chars: int) -> str:
     """Cut s to size. Half an emoji becomes "?", or the exporter drops the whole text."""
     return middle_truncate(s, max_chars).encode(errors="replace").decode()
+
+
+def _split_level(model: str) -> tuple[str, str]:
+    """The model name and its thinking level. traceroot has prices for the plain name only."""
+    m = _LEVEL_RE.fullmatch(model)
+    return (m[1], m[2]) if m else (model, "")
 
 
 class TurnSpans:
@@ -127,7 +136,7 @@ class TurnSpans:
         end_ns = max(turn.start_ns, turn.stop_ns, turn.last_ns)
         results: list[dict] = []
         for step in turn.steps:
-            model = step.model or self.model
+            model, level = _split_level(step.model or self.model)
             output = step.text
             if step.tool_calls:
                 calls = [{"name": c["name"], "input": c["input"]} for c in step.tool_calls]
@@ -141,6 +150,8 @@ class TurnSpans:
             }
             if step_input := self._input(cid, results, step.inputs):
                 attrs[OI["INPUT"]] = step_input
+            if level:
+                attrs["antigravity.thinking_level"] = level
             if step.thinking:
                 attrs["antigravity.thinking"] = self._text(step.thinking)
             llm = self._start(f"{cid}:{step.index}", model, "LLM", step.start_ns, attrs, root)

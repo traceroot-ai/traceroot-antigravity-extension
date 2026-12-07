@@ -116,6 +116,24 @@ def test_llm_attributes_with_tool_call(chat):
     }
 
 
+@pytest.mark.parametrize(
+    ("written", "model", "level"),
+    [
+        ("gemini-4-hydrogen-high", "gemini-4-hydrogen", "high"),
+        ("gemini-4-neon-xhigh", "gemini-4-neon", "xhigh"),
+        ("claude-opus-5-5-thinking", "claude-opus-5-5", "thinking"),
+        ("gemini-4-hydrogen", "gemini-4-hydrogen", None),
+    ],
+)
+def test_thinking_level_is_not_in_the_model_name(tmp_path, written, model, level):
+    llm, _ = build(Chat(tmp_path, "main").prompt(0, "hi").model(1, "done", model=written))
+
+    assert llm.name == model
+    assert llm.attributes["llm.model_name"] == model
+    assert llm.attributes["gen_ai.response.model"] == model
+    assert llm.attributes.get("antigravity.thinking_level") == level
+
+
 def test_llm_input_is_tool_results(chat):
     _, _, last, _ = build(chat)
 
