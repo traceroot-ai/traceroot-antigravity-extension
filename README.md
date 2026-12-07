@@ -1,129 +1,150 @@
-# traceroot for Antigravity
+# traceroot-antigravity-extension
 
-Send Antigravity conversations to traceroot as OpenTelemetry traces. The plugin reads Antigravity's transcript from its hooks and sends completed spans to your traceroot host.
+traceroot observability plugin for Antigravity. Every Antigravity turn shows up in traceroot as one trace:
 
-## Requirements
+```
+AGENT  Antigravity Turn         prompt in, final answer out
+├─ LLM   <model>                one per model step
+│   ├─ TOOL  run_command        tool input, output, exit code, error
+│   └─ TOOL  invoke_subagent
+│       └─ AGENT  Antigravity Subagent    its own LLM and TOOL spans
+└─ LLM   <model>
+```
 
-- Antigravity CLI (`agy`) with plugin support.
-- Node.js 22 or later on `PATH` when hooks run.
-- A traceroot API key.
+A turn is one prompt from you and everything the agent does for it. Tool spans take the tool's name, such as `run_command`. The model's thinking goes in the LLM span's metadata.
 
-The plugin is shipped as a ready-to-run JavaScript file. It has no separate dependency installation step.
+## How it works
+
+Antigravity runs `hooks/traceroot_hook.py` on three hook events:
+
+| Hook | What the plugin does |
+|---|---|
+| `SessionStart` | Saves a small note and makes sure the background worker runs |
+| `PostToolUse` | Saves a note: which chat, which step, the time, the error if any |
+| `Stop` | Reads the transcript, saves each finished turn, sends it |
+
+A subagent's `Stop` counts as a recording hook. Its note is saved under the main chat, so a subagent never gets its own trace. The plugin does not use `PreToolUse`, because a wrong reply from that hook can block a tool.
+
+Antigravity writes the chat to a transcript file, one JSON line per step. The plugin reads the full transcript when it exists. It takes the prompt, each model step, each tool call, the output, the times and the token counts from there. The notes hold no tool output. Notes live in `~/.gemini/state/traceroot/<conversation_id>/`. Only your own user account can open that folder. A chat's folder is removed after 30 days without use.
+
+Antigravity writes the token counts for each model step. Each LLM span gets its own counts. Antigravity leaves cached tokens out of the input count, so the plugin sends input plus cache read as the input. If a step has no counts, traceroot estimates them from the text. traceroot works out the cost from the model name.
+
+Antigravity can fire `Stop` before the final answer is in the transcript. The plugin waits up to 2 seconds for it. If the answer comes later, the worker sends the turn again with the answer.
+
+A failed tool is marked as an error. A command that exits with a code other than 0 counts as failed. A turn that stopped with an error or hit a limit is marked as an error at the top. A cancelled turn is not.
+
+Only turns since the plugin's first hook in a chat are sent, and only turns active in the last 24 hours. Old chats never flood traceroot.
+
+A turn you make while tracing is off is never sent, also not after you turn tracing on again. Turns that were already pending wait, and go out if tracing is on again within 24 hours.
+
+### Live steps
+
+While a turn runs, the background worker sends the steps that are done, so you can watch the turn in traceroot. It never sends the top span while the turn runs, because traceroot reads that span as "this trace is done". When the turn ends, the plugin sends the whole turn again. The span ids stay the same, so traceroot keeps one copy.
+
+### Subagents
+
+A subagent is a helper agent that the main agent starts with an `invoke_subagent` call. Its steps sit under that call, in the same trace. The span shows the subagent's id, type and role. The plugin finds the subagent's transcript from the id in the call's output. It never opens a path that came from tool output.
+
+Subagents of subagents nest the same way, up to 10 levels deep. There is no limit on how many a turn can have. A subagent the plugin cannot find or read is left out, and the rest of the turn is still sent.
+
+If the main agent stops before a subagent is done, the turn is sent right away. The worker sends the later steps as they finish. When the last subagent is done, the whole turn is sent again.
+
+### Sending
+
+A turn counts as sent only when traceroot accepts it. If the send fails (offline, server error, timeout), the turn stays in `pending/`. The next `Stop` or the worker sends it again, for up to 24 hours and at most 50 turns per chat. A resend reuses the same span ids. Pending turns only go out with the same API key and host they were saved under.
+
+A big turn goes out in parts of at most 12 MiB and 1,024 spans. If a send stops halfway, the next try sends only the parts that are missing. One send gives up after about 5 seconds in the `Stop` hook and about 20 seconds in the worker.
+
+The worker starts from a recording hook, or from a `Stop` that leaves work to do. There is one worker per host and API key. It runs for about two minutes, checks for live steps, missed stops and pending turns, and waits up to 15 seconds between checks. Antigravity does not wait for it.
+
+Tracing never blocks Antigravity. The hook catches every error, prints `{}` and exits 0. The one exception is `fail_on_error`, which is for testing.
 
 ## Install
 
-Install from a local checkout containing `plugin.json` and `hooks.json`.
+1. Get an API key from your traceroot workspace.
+2. Create `~/.gemini/config/traceroot.json`:
 
-```sh
-agy plugin install /path/to/traceroot-antigravity-extension
-```
+   ```json
+   { "api_key": "tr-...", "host_url": "https://app.traceroot.ai" }
+   ```
 
-Once the plugin files are available on GitHub, install from the repository URL.
+   Env vars win over the file. Antigravity started from the Dock does not see shell env vars, so the file is the safer choice.
+3. Install the plugin from a local checkout, or from the repo:
 
-```sh
-agy plugin install https://github.com/traceroot-ai/traceroot-antigravity-extension
-```
+   ```bash
+   agy plugin install /path/to/traceroot-antigravity-extension
+   agy plugin install https://github.com/traceroot-ai/traceroot-antigravity-extension
+   ```
 
-Antigravity documents installation from both a local directory and a GitHub repository. See [plugin installation](https://antigravity.google/docs/marketplace/#install-from-your-shell-agy-plugin).
+   To check the plugin files first, run `agy plugin validate .` in the checkout.
 
-Confirm that the plugin is installed and enabled.
+Tracing is on as soon as an API key is set. With no key, nothing is sent. The plugin saves nothing for a new chat, and only the time for a chat it already knows.
 
-```sh
-agy plugin list
-```
+The recording hooks need only plain `python3` 3.9 or newer, with no extra packages. The `Stop` hook and the worker use [`uv`](https://docs.astral.sh/uv/) to install their packages on first run. The first hook starts that setup in the background, so `Stop` does not wait for it. Without `uv`, they fall back to `python3`, which needs Python 3.11+ and `pip install traceroot`. Stock macOS ships Python 3.9, so install `uv` there.
 
-Plugin hooks run while the plugin is enabled. In an interactive CLI session, use `/hooks` to inspect the active hooks. Use the profile where you installed and enabled the plugin. For headless runs, check that the plugin is enabled and use the smoke check below. See [Antigravity hooks](https://antigravity.google/docs/hooks/) and [headless mode](https://antigravity.google/docs/cli/headless/).
+## Config
 
-## Configure
+The settings come from env vars, then the project file, then `~/.gemini/config/traceroot.json`. The first one that is set wins.
 
-Tracing is off by default. It starts only when it is enabled and an API key is configured. Without both, the plugin does not save or send trace data.
+| Key (file / env) | Default | Meaning |
+|---|---|---|
+| `api_key` / `TRACEROOT_API_KEY` | none | Required. No key, no tracing |
+| `host_url` / `TRACEROOT_HOST_URL` | `https://app.traceroot.ai` | traceroot host |
+| `enabled` / `TRACEROOT_ENABLED` | `true` | `false`, `0`, `no` or `off` turns tracing off |
+| `environment` / `TRACEROOT_ENVIRONMENT` | none | Environment name on every span, e.g. `staging` |
+| `user_id` / `TRACEROOT_PLUGIN_USER_ID` | none | User id on every span |
+| `max_chars` / `TRACEROOT_PLUGIN_MAX_CHARS` | `20000` | Truncate each input/output, middle elided |
+| `max_request_bytes` / `TRACEROOT_PLUGIN_MAX_REQUEST_BYTES` | `12582912` (12 MiB) | Largest request sent to traceroot |
+| `capture_images` / `TRACEROOT_PLUGIN_CAPTURE_IMAGES` | `false` | Send images in spans. See below |
+| `debug` / `TRACEROOT_PLUGIN_DEBUG` | `false` | Log to `~/.gemini/state/traceroot/debug.log` |
+| `fail_on_error` / `TRACEROOT_PLUGIN_FAIL_ON_ERROR` | `false` | Exit 1 when a hook hits a problem. For testing |
 
-Create `~/.gemini/config/traceroot.json` with these settings.
+For `capture_images`, `debug` and `fail_on_error`, the values `1`, `true` and `yes` turn the setting on.
+
+### Project file
+
+A project can have its own `.agents/traceroot.json`. It can set `enabled`, `environment`, `user_id`, `max_chars`, `max_request_bytes`, `debug` and `fail_on_error`. For example, to turn tracing off in one repo:
 
 ```json
-{
-  "enabled": true,
-  "api_key": "your key from app.traceroot.ai"
-}
+{ "enabled": false }
 ```
 
-For a self-hosted traceroot instance, set `host_url`. Environment variables override the project config, which overrides your user config. Hook processes might not inherit shell environment variables, so the config file is the reliable way to provide the key.
+It can never set `api_key`, `host_url` or `capture_images`. Those keys are ignored. A repo you open cannot send your traces somewhere else or start sending your images.
 
-A project may use `.agents/traceroot.json` for non-secret settings, including `enabled`, `environment`, `user_id`, `max_chars`, `max_request_bytes`, `debug`, and `fail_on_error`. Project config cannot set the API key, host URL, or enable image capture. This prevents a repository you open from redirecting authenticated traces or enabling screenshot upload.
+### Images
 
-| Setting | Environment variable(s), in precedence order | Default | Purpose |
-|---|---|---:|---|
-| `enabled` | `TRACE_TO_TRACEROOT` | `false` | Enable tracing. Requires an API key too. |
-| `api_key` | `TRACEROOT_ANTIGRAVITY_API_KEY`, `TRACEROOT_API_KEY` | none | traceroot API key. |
-| `host_url` | `TRACEROOT_ANTIGRAVITY_HOST_URL`, `TRACEROOT_HOST_URL` | `https://app.traceroot.ai` | traceroot server URL. |
-| `environment` | `TRACEROOT_ENVIRONMENT` | none | Optional environment label, such as `staging`. |
-| `user_id` | `TRACEROOT_ANTIGRAVITY_USER_ID` | none | Optional user label. |
-| `max_chars` | `TRACEROOT_ANTIGRAVITY_MAX_CHARS` | `20000` | Maximum characters for each text field before middle elision. |
-| `max_request_bytes` | `TRACEROOT_ANTIGRAVITY_MAX_REQUEST_BYTES` | `12582912` (12 MiB) | Target maximum size for an upload request. |
-| `capture_images` | `TRACEROOT_ANTIGRAVITY_CAPTURE_IMAGES` | `false` | Include supported images when enabled. This can send screenshots and other image content. |
-| `debug` | `TRACEROOT_ANTIGRAVITY_DEBUG` | `false` | Write diagnostic lines to the debug log. |
-| `fail_on_error` | `TRACEROOT_ANTIGRAVITY_FAIL_ON_ERROR` | `false` | Make hook read or send errors visible as a failing hook, for diagnosis. |
+Images are off by default. With `capture_images` on, PNG, JPEG, GIF and WebP images are sent whole, and `max_chars` cuts only the text around them. An image in your prompt goes in the LLM span that got the prompt. A tool's image goes in that tool span's output. Every other place shows a short note, like `[image: see first model call]`. An image over 5 MiB, or one that makes a span over 8 MiB, becomes a note that says so. The plugin only reads image files inside that chat's own folder.
 
-For boolean settings, `true` and `1` enable the setting. Other values switch it off. Empty environment variables count as unset. Invalid or non-positive `max_chars` and `max_request_bytes` values use their defaults. A missing or malformed settings file is treated as empty.
+### Secrets
 
-## What is sent
+The plugin does not hide secrets. If a tool prints a secret, the secret is in the trace. The plugin never writes the API key to the debug log.
 
-When tracing is enabled, the plugin sends prompts, model answers, reasoning text present in the transcript, tool names and inputs, tool outputs and errors, token counts, and available GitHub repository and commit information. Images are omitted unless `capture_images` is enabled.
+## Develop
 
-Long text is middle-elided to the configured `max_chars`, preserving the beginning and end. Secrets printed by a tool, included in a prompt, or returned in output can be sent in the trace. The API key is used for authentication and is not included in traces or debug logs.
-
-## How a turn is traced
-
-Antigravity sends JSON to `PostToolUse` and `Stop` on stdin. The plugin opens the transcript listed by the hook, preferring the full transcript when available. Each `PostToolUse` sends ready model and tool spans. `Stop` closes the turn and sends its root span. The plugin returns `{}` to let Antigravity continue its normal workflow. [Antigravity lifecycle hooks](https://antigravity.google/docs/hooks/)
-
-With `agy` 1.5.25, child hooks included a root conversation ID, and the parent’s subagent tool result included a link to the child transcript. The plugin uses that link to put child spans under the invoking tool in the original turn. Local prompt images recorded by the Antigravity App are read only when image capture is enabled and the file is inside that conversation’s artifact directory.
-
-## Local files and delivery
-
-Delivery state lives beside the transcript so retries can resume from the original conversation.
-
-- `<transcript>.traceroot-sent.json` records accepted spans.
-- `<transcript>.traceroot-lock` serializes hooks for one conversation.
-- `<transcript>.traceroot-drain-lock` prevents multiple background drainers for one conversation.
-- `<transcript>.traceroot-pending/` holds hook work handed off to another run.
-
-A background process can finish handed-off work for up to two minutes. Ordinary failed uploads are retried by a later hook for that conversation. If the last upload fails and the conversation is never used again, unsent spans remain in its transcript and are retried only when a later hook runs for that conversation. Retries reuse span IDs to avoid duplicate traces.
-
-Debug logging is off by default. When enabled, the plugin appends lines to the following file.
-
-```text
-~/.gemini/state/traceroot/debug.log
+```bash
+uv sync --frozen
+uv run ruff check .
+uv run ruff format --check .
+uv run pytest -q
 ```
 
-The log records hook activity, counts, no-op reasons, and errors.
+Lint and format follow the TraceRoot repo's ruff rules. CI also runs a recording hook under Python 3.9.
 
-## Check that it works
+Feed a hook payload by hand. This one needs an API key in `~/.gemini/config/traceroot.json`, and it writes a note to `~/.gemini/state/traceroot/`:
 
-1. Confirm Node is available: `node --version` (22 or later).
-2. Confirm tracing is enabled and the API key and host are correct in `~/.gemini/config/traceroot.json`.
-3. In an interactive `agy` session, confirm the plugin is enabled (`agy plugin list`) and inspect hooks with `/hooks`.
-4. Run a short prompt in a workspace, for example: `agy -p "Reply with the word hello."`
-5. Look for the conversation trace in traceroot.
-6. If no trace appears, set `"debug": true`, run another short prompt in that same conversation, then inspect `~/.gemini/state/traceroot/debug.log`. Check the hook event, configuration, Node availability, host URL, and network/API response.
-
-## Headless runs and CI
-
-Antigravity supports non-interactive prompts with `agy -p`. Its headless documentation says a headless run uses cached credentials; authenticate with an interactive `agy` session first when needed. Plugins can be installed and managed from the shell with `agy plugin install`, `agy plugin list`, `agy plugin enable`, and `agy plugin disable`.
-
-For CI, make sure the plugin is installed and enabled in the profile used by the job, Node 22+ is on `PATH`, the traceroot config file is present in that profile, and Antigravity itself has usable credentials. Run a short smoke prompt.
-
-```sh
-agy -p "Reply with the word hello."
+```bash
+echo '{"hookEventName":"PostToolUse","conversationId":"c1","rootConversationId":"c1","stepIdx":2,"toolCall":{"name":"run_command","args":{}},"result":"x"}' \
+  | python3 hooks/traceroot_hook.py
 ```
 
-With the default output format, `-p` prints the agent response to stdout and diagnostics to stderr. Check traceroot for the trace and use the debug log if it is missing. Hook behavior in headless mode can depend on the installed CLI version and profile, so verify it in the target environment before relying on it in a pipeline.
+## Not covered yet
 
-See Google's [Antigravity CLI headless mode documentation](https://antigravity.google/docs/cli/headless/) for authentication, output formats, permissions, and CI examples.
+- Turns from before you installed the plugin.
+- A cancelled turn that got no `Stop`, in a chat you never use again. Its finished steps are in traceroot, but not its top span.
+- Windows. The plugin needs `sh`.
+- Small model calls Antigravity makes on its own, like naming the chat. They are not in the transcript.
+- Some paths are not tested on a real run yet: a message you send while the agent works, cancelling a turn in the app, and a chat with images.
 
-## Development
+## License
 
-Run the test suite with Node's built-in test runner.
-
-```sh
-node --test
-```
+Apache-2.0. See [LICENSE](LICENSE).

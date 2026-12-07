@@ -1,7 +1,7 @@
 {
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "traceroot-antigravity-extension",
-  "displayName": "Traceroot",
+  "displayName": "traceroot",
   "version": "0.1.0",
-  "description": "Send Antigravity turn, model, tool, and subagent traces to Traceroot."
+  "description": "Send Antigravity turn, model, tool, and subagent traces to traceroot."
 }
